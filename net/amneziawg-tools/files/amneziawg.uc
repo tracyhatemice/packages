@@ -4,6 +4,7 @@
 import * as fs from 'fs';
 
 const AWG = '/usr/bin/awg';
+const AWG_WATCHDOG = '/usr/bin/amneziawg_watchdog';
 
 // AmneziaWG obfuscation parameters: UCI option name -> awg config key.
 // Adding a parameter in a future AmneziaWG release is a one-line change here.
@@ -53,6 +54,41 @@ function flag_enabled(value) {
 		match(value, /^[0-9]*[1-9][0-9]*$/) != null;
 }
 
+function watchdog_service(iface) {
+	return sprintf('amneziawg_watchdog_%s', iface);
+}
+
+function watchdog_start(iface) {
+	let msg = {
+		name: watchdog_service(iface),
+		instances: {
+			main: {
+				command: [ AWG_WATCHDOG, iface ],
+				respawn: [ '3600', '1', '10' ],
+				stdout: true,
+				stderr: true
+			}
+		}
+	};
+
+	system([ 'ubus', 'call', 'service', 'set', sprintf('%J', msg) ]);
+}
+
+function watchdog_stop(iface) {
+	system([ 'ubus', '-S', 'call', 'service', 'delete', sprintf('%J', { name: watchdog_service(iface) }) ]);
+}
+
+// A peer using an IP address directly has nothing to re-resolve.
+function has_named_endpoint(peers) {
+	for (let peer in peers) {
+		let host = peer.endpoint_host;
+		if (host && !match(host, /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/) && index(host, ':') < 0)
+			return true;
+	}
+
+	return false;
+}
+
 function awg_exists() {
 	return fs.access(AWG, fs.F_OK);
 }
@@ -88,7 +124,12 @@ function ensure_key_is_generated(cursor, section_name) {
 }
 
 function to_array(val) {
-	return type(val) == 'array' ? val : split(val, /\s+/);
+	if (type(val) == 'array')
+		return val;
+	if (type(val) != 'string')
+		return [];
+	let s = trim(val);
+	return length(s) ? split(s, /\s+/) : [];
 }
 
 function parse_address(addr) {
@@ -125,10 +166,13 @@ function load_peers(cursor, iface) {
 		let peer_p_ka = peer_section.persistent_keepalive;
 		let peer_psk = peer_section.preshared_key;
 
-		if (!peer_key)
+		if (!peer_key) {
+			warn('amneziawg: ', iface, ', peer section ', peer_section['.name'], ': no public_key, skipping the peer\n');
 			return;
+		}
 
 		let peer_data = {
+			section: peer_section['.name'],
 			public_key: peer_key,
 			preshared_key: peer_psk,
 			endpoint_host: peer_eph,
@@ -142,6 +186,75 @@ function load_peers(cursor, iface) {
 	});
 
 	return peers;
+}
+
+const WG_KEY_RE = /^[A-Za-z0-9+/]{43}=$/;
+
+// awg's config parser refuses the whole configuration for one bad value, so a
+// peer section that uci holds broken takes the interface down with it. Each
+// value is checked against awg's own grammar here, and a refused one costs its
+// line instead of the tunnel. Every refusal is logged with the interface and
+// the peer's uci section, so the operator can find the offending section.
+function warn_peer(iface, peer, what) {
+	warn('amneziawg: ', iface, ', peer ', peer.section, ' (', peer.public_key, '): omitting ', what, '\n');
+}
+
+function valid_wg_key(v) {
+	return type(v) == 'string' && match(v, WG_KEY_RE);
+}
+
+// awg parses PersistentKeepalive with u16_range_from_string(), accepting
+// 0-65535 or lo-hi ranges while rejecting literal "off" and lacking a
+// UINT16_MAX check. Normalize "off" to 0 and validate range bounds here.
+function keepalive_value(v) {
+	if (type(v) != 'string' || v == '')
+		return null;
+	if (lc(v) == 'off')
+		return '0';
+	let m = match(v, /^([0-9]{1,5})(-([0-9]{1,5}))?$/);
+	if (!m)
+		return null;
+	let lo = int(m[1]), hi = (m[3] != null) ? int(m[3]) : lo;
+	return (lo <= 65535 && hi <= 65535 && hi >= lo) ? v : null;
+}
+
+// awg resolves a port name through /etc/services; the digits go to the config
+// as they are, because awg takes them either way and the config grammar wants a
+// number. Returns null for a port that awg would refuse.
+function port_number(v) {
+	if (type(v) != 'string' || v == '')
+		return null;
+	if (match(v, /^[0-9]+$/))
+		return (int(v) >= 1 && int(v) <= 65535) ? v : null;
+
+	let services = fs.readfile('/etc/services');
+	if (!services)
+		return null;
+
+	for (let line in split(services, '\n')) {
+		let fields = split(trim(line), /\s+/);
+		if (length(fields) >= 2 && fields[0] == v && match(fields[1], /\/udp$/))
+			return substr(fields[1], 0, index(fields[1], '/'));
+	}
+
+	return null;
+}
+
+// An address literal goes to awg as it is. A name resolves through nslookup,
+// the resolver busybox ships: ucode has no getaddrinfo, and the exit code
+// alone is not reliable across busybox versions, so the answer decides.
+function resolves(host) {
+	if (match(host, /^[0-9.]+$/) || index(host, ':') >= 0)
+		return true;
+
+	let proc = fs.popen(sprintf("nslookup '%s' 2>/dev/null", replace(host, "'", "'\\''")), 'r');
+	if (!proc)
+		return false;
+
+	let out = proc.read('all');
+	proc.close();
+
+	return index(out, 'Name:') >= 0;
 }
 
 function proto_setup(proto) {
@@ -190,17 +303,33 @@ function proto_setup(proto) {
 	let ipv6_routes = [];
 
 	for (let peer in config.peers) {
+		if (!valid_wg_key(peer.public_key)) {
+			warn_peer(iface, peer, 'the peer: the public key is not an AmneziaWG key');
+			continue;
+		}
+
 		awg_config += '\n[Peer]\n';
 		awg_config += sprintf('PublicKey=%s\n', peer.public_key);
 
-		if (peer.preshared_key)
-			awg_config += sprintf('PresharedKey=%s\n', peer.preshared_key);
+		if (peer.preshared_key) {
+			if (valid_wg_key(peer.preshared_key))
+				awg_config += sprintf('PresharedKey=%s\n', peer.preshared_key);
+			else
+				warn_peer(iface, peer, 'PresharedKey: the value is not an AmneziaWG key');
+		}
 
 		if (peer.endpoint_host) {
-			let eph = peer.endpoint_host;
-			if (index(eph, ':') >= 0 && substr(eph, 0, 1) != '[')
-				eph = sprintf('[%s]', eph);
-			awg_config += sprintf('Endpoint=%s:%s\n', eph, peer.endpoint_port);
+			let port = port_number(peer.endpoint_port);
+			if (port == null)
+				warn_peer(iface, peer, sprintf('Endpoint: the port %s of host %s is neither a number nor a service name', peer.endpoint_port, peer.endpoint_host));
+			else if (!resolves(peer.endpoint_host))
+				warn_peer(iface, peer, sprintf('Endpoint: the host %s (port %s) does not resolve', peer.endpoint_host, port));
+			else {
+				let eph = peer.endpoint_host;
+				if (index(eph, ':') >= 0 && substr(eph, 0, 1) != '[')
+					eph = sprintf('[%s]', eph);
+				awg_config += sprintf('Endpoint=%s:%s\n', eph, port);
+			}
 		}
 
 		if (peer.allowed_ips) {
@@ -221,8 +350,13 @@ function proto_setup(proto) {
 			}
 		}
 
-		if (peer.persistent_keepalive)
-			awg_config += sprintf('PersistentKeepalive=%s\n', peer.persistent_keepalive);
+		if (peer.persistent_keepalive) {
+			let ka = keepalive_value(peer.persistent_keepalive);
+			if (ka != null)
+				awg_config += sprintf('PersistentKeepalive=%s\n', ka);
+			else
+				warn_peer(iface, peer, sprintf('PersistentKeepalive: the value %s is neither 0-65535, lo-hi range, nor off', peer.persistent_keepalive));
+		}
 	}
 
 	let awg_proc = fs.popen(sprintf('%s syncconf %s /dev/stdin', AWG, iface), 'w');
@@ -304,10 +438,15 @@ function proto_setup(proto) {
 	}
 
 	proto.update_link(true, link_data);
+
+	watchdog_stop(iface);
+	if (config.watchdog == '1' && has_named_endpoint(config.peers))
+		watchdog_start(iface);
 }
 
 function proto_teardown(proto) {
 	let iface = proto.iface;
+	watchdog_stop(iface);
 	system(sprintf('ip link del dev %s 2>/dev/null', iface));
 	proto.update_link(false);
 }

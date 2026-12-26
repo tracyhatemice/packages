@@ -20,14 +20,17 @@ PKG_LICENSE_FILES:=LICENSE
 PKG_CPE_ID:=cpe:/a:pymumu:smartdns
 
 PKG_CONFIG_DEPENDS:=CONFIG_PACKAGE_smartdns-ui
-PKG_BUILD_DEPENDS:=PACKAGE_smartdns-ui:node/host PACKAGE_smartdns-ui:rust-bindgen/host
+PKG_BUILD_DEPENDS:=PACKAGE_smartdns-ui:node/host
 PKG_BUILD_PARALLEL:=1
 
 RUST_PKG_FEATURES:=build-release
-RUST_PKG_LOCKED:=0
+CARGO_PKG_ARGS = $(if $(PKG_SKIP_DOWNLOAD),,--offline)
 
 include $(INCLUDE_DIR)/package.mk
-include $(INCLUDE_DIR)/rust-package.mk
+include $(INCLUDE_DIR)/rust-values.mk
+
+PKG_BUILD_DEPENDS+=$(patsubst %,PACKAGE_smartdns-ui:%,$(RUST_PKG_BUILD_DEPENDS))
+PKG_CONFIG_DEPENDS+=$(RUST_PKG_CONFIG_DEPENDS)
 
 MAKE_PATH:=src
 MAKE_VARS+= VER=$(PKG_VERSION)

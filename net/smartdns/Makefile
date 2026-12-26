@@ -27,7 +27,7 @@ RUST_PKG_FEATURES:=build-release
 RUST_PKG_LOCKED:=0
 
 include $(INCLUDE_DIR)/package.mk
-include ../../lang/rust/rust-package.mk
+include $(INCLUDE_DIR)/rust-package.mk
 
 MAKE_PATH:=src
 MAKE_VARS+= VER=$(PKG_VERSION)

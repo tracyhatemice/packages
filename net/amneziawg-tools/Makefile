@@ -10,7 +10,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=amneziawg-tools
 
 PKG_VERSION:=3.1.20260812
-PKG_RELEASE:=4
+PKG_RELEASE:=5
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/amnezia-vpn/amneziawg-tools/tar.gz/refs/tags/v$(PKG_VERSION)?
@@ -51,6 +51,7 @@ define Package/amneziawg-tools/install
 	$(INSTALL_DIR) $(1)/usr/bin/
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/src/wg $(1)/usr/bin/awg
 	$(INSTALL_BIN) ./files/amneziawg_watchdog $(1)/usr/bin/
+	$(INSTALL_BIN) ./files/amneziawg_up_route $(1)/usr/bin/
 	$(INSTALL_DIR) $(1)/lib/netifd/proto/
 	$(INSTALL_DATA) ./files/amneziawg.uc $(1)/lib/netifd/proto/
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
